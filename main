@@ -1,0 +1,453 @@
+
+
+# Load required libraries
+
+library(shiny)
+library(shinydashboard)
+library(DT)
+library(ggplot2)
+library(dplyr)
+library(qcc)
+library(shinyalert)
+
+
+# UI
+ui <- dashboardPage(
+  skin = "blue",
+  dashboardHeader(title = "📊 X-bar & R Control Charts"),
+  
+  dashboardSidebar(
+    sidebarMenu(
+      menuItem("Data Upload", tabName = "upload", icon = icon("upload")),
+      menuItem("Control Charts", tabName = "charts", icon = icon("chart-line")),
+      menuItem("Summary & Decisions", tabName = "summary", icon = icon("clipboard-check"))
+    )
+  ),
+  
+  dashboardBody(
+    useShinyalert(),
+    
+    tags$head(
+      tags$style(HTML("
+        .box.box-solid.box-primary>.box-header {
+          color:#fff;
+          background:#3c8dbc
+        }
+        .box.box-solid.box-success>.box-header {
+          color:#fff;
+          background:#00a65a
+        }
+        .btn-file {
+          position: relative;
+          overflow: hidden;
+        }
+      "))
+    ),
+    
+    tabItems(
+      # Data Upload Tab
+      tabItem(
+        tabName = "upload",
+        fluidRow(
+          box(
+            title = "📁 Upload Dataset", 
+            status = "primary", 
+            solidHeader = TRUE,
+            width = 12,
+            fileInput("file", "Choose CSV File",
+                      accept = c("text/csv", "text/comma-separated-values,text/plain", ".csv")),
+            actionButton("remove_data", "🗑️ Remove Dataset", class = "btn-danger"),
+            hr(),
+            helpText("Note: Your CSV should contain subgroup measurements in columns.")
+          )
+        ),
+        
+        fluidRow(
+          box(
+            title = "📋 Current Dataset",
+            status = "success",
+            solidHeader = TRUE,
+            width = 12,
+            DTOutput("data_table"),
+            hr(),
+            h4("➕ Add New Row"),
+            uiOutput("new_row_inputs"),
+            actionButton("add_row", "Add Row", class = "btn-success", icon = icon("plus"))
+          )
+        )
+      ),
+      
+      # Control Charts Tab
+      tabItem(
+        tabName = "charts",
+        fluidRow(
+          valueBoxOutput("ucl_xbar_box"),
+          valueBoxOutput("cl_xbar_box"),
+          valueBoxOutput("lcl_xbar_box")
+        ),
+        
+        fluidRow(
+          box(
+            title = "📈 X-bar Chart",
+            status = "primary",
+            solidHeader = TRUE,
+            width = 12,
+            plotOutput("xbar_chart", height = "400px"),
+            downloadButton("download_xbar", "Download X-bar Chart", class = "btn-info")
+          )
+        ),
+        
+        fluidRow(
+          valueBoxOutput("ucl_r_box"),
+          valueBoxOutput("cl_r_box"),
+          valueBoxOutput("lcl_r_box")
+        ),
+        
+        fluidRow(
+          box(
+            title = "📉 R Chart",
+            status = "success",
+            solidHeader = TRUE,
+            width = 12,
+            plotOutput("r_chart", height = "400px"),
+            downloadButton("download_r", "Download R Chart", class = "btn-info")
+          )
+        )
+      ),
+      
+      # Summary Tab
+      tabItem(
+        tabName = "summary",
+        fluidRow(
+          box(
+            title = "📊 Dataset Summary",
+            status = "primary",
+            solidHeader = TRUE,
+            width = 12,
+            verbatimTextOutput("data_summary")
+          )
+        ),
+        
+        fluidRow(
+          box(
+            title = "🎯 Control Chart Analysis",
+            status = "success",
+            solidHeader = TRUE,
+            width = 12,
+            htmlOutput("chart_decisions")
+          )
+        )
+      )
+    )
+  )
+)
+
+# Server
+server <- function(input, output, session) {
+  
+  # Reactive values
+  rv <- reactiveValues(
+    data = NULL,
+    original_limits = NULL,
+    xbar_stats = NULL,
+    r_stats = NULL
+  )
+  
+  # File upload
+  observeEvent(input$file, {
+    req(input$file)
+    
+    tryCatch({
+      # Check if file is CSV
+      if (!grepl("\\.csv$", input$file$name, ignore.case = TRUE)) {
+        shinyalert("Error!", "Please upload a CSV file format only.", type = "error")
+        return(NULL)
+      }
+      
+      data <- read.csv(input$file$datapath, stringsAsFactors = FALSE)
+      
+      if (ncol(data) < 2) {
+        shinyalert("Error!", "Dataset must have at least 2 columns (subgroups).", type = "error")
+        return(NULL)
+      }
+      
+      rv$data <- data
+      
+      # Calculate original control limits
+      data_matrix <- as.matrix(data)
+      xbar_values <- rowMeans(data_matrix, na.rm = TRUE)
+      r_values <- apply(data_matrix, 1, function(x) max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+      
+      n <- ncol(data)
+      
+      # X-bar chart statistics
+      xbar_mean <- mean(xbar_values, na.rm = TRUE)
+      r_mean <- mean(r_values, na.rm = TRUE)
+      
+      # Control chart constants
+      A2 <- c(1.880, 1.023, 0.729, 0.577, 0.483, 0.419, 0.373, 0.337, 0.308)[min(n-1, 9)]
+      D3 <- c(0, 0, 0, 0, 0, 0.076, 0.136, 0.184, 0.223)[min(n-1, 9)]
+      D4 <- c(3.267, 2.574, 2.282, 2.114, 2.004, 1.924, 1.864, 1.816, 1.777)[min(n-1, 9)]
+      
+      rv$xbar_stats <- list(
+        CL = xbar_mean,
+        UCL = xbar_mean + A2 * r_mean,
+        LCL = xbar_mean - A2 * r_mean
+      )
+      
+      rv$r_stats <- list(
+        CL = r_mean,
+        UCL = D4 * r_mean,
+        LCL = D3 * r_mean
+      )
+      
+      rv$original_limits <- list(xbar = rv$xbar_stats, r = rv$r_stats)
+      
+      shinyalert("Success!", "Dataset uploaded successfully!", type = "success")
+      
+    }, error = function(e) {
+      shinyalert("Error!", paste("Failed to read CSV file:", e$message), type = "error")
+    })
+  })
+  
+  # Remove data
+  observeEvent(input$remove_data, {
+    rv$data <- NULL
+    rv$original_limits <- NULL
+    rv$xbar_stats <- NULL
+    rv$r_stats <- NULL
+    shinyalert("Removed!", "Dataset has been removed.", type = "info")
+  })
+  
+  # Display data table
+  output$data_table <- renderDT({
+    req(rv$data)
+    datatable(rv$data, options = list(pageLength = 10, scrollX = TRUE))
+  })
+  
+  # Dynamic inputs for new row
+  output$new_row_inputs <- renderUI({
+    req(rv$data)
+    n_cols <- ncol(rv$data)
+    
+    lapply(1:n_cols, function(i) {
+      numericInput(paste0("col_", i), 
+                   label = paste("Column", i, ":"), 
+                   value = 0)
+    })
+  })
+  
+  # Add new row
+  observeEvent(input$add_row, {
+    req(rv$data)
+    
+    n_cols <- ncol(rv$data)
+    new_row <- sapply(1:n_cols, function(i) {
+      input[[paste0("col_", i)]]
+    })
+    
+    if (any(is.null(new_row))) {
+      shinyalert("Error!", "Please fill all column values.", type = "error")
+      return()
+    }
+    
+    rv$data <- rbind(rv$data, new_row)
+    shinyalert("Added!", "New row added successfully!", type = "success")
+  })
+  
+  # X-bar Chart
+  output$xbar_chart <- renderPlot({
+    req(rv$data, rv$original_limits)
+    
+    data_matrix <- as.matrix(rv$data)
+    xbar_values <- rowMeans(data_matrix, na.rm = TRUE)
+    
+    df <- data.frame(
+      Sample = 1:length(xbar_values),
+      Xbar = xbar_values
+    )
+    
+    limits <- rv$original_limits$xbar
+    
+    ggplot(df, aes(x = Sample, y = Xbar)) +
+      geom_line(color = "steelblue", size = 1) +
+      geom_point(color = "steelblue", size = 3) +
+      geom_hline(yintercept = limits$CL, color = "green", linetype = "solid", size = 1.2) +
+      geom_hline(yintercept = limits$UCL, color = "red", linetype = "dashed", size = 1) +
+      geom_hline(yintercept = limits$LCL, color = "red", linetype = "dashed", size = 1) +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$UCL, 
+               label = paste("UCL =", round(limits$UCL, 3)), vjust = -0.5, color = "red") +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$CL, 
+               label = paste("CL =", round(limits$CL, 3)), vjust = -0.5, color = "green") +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$LCL, 
+               label = paste("LCL =", round(limits$LCL, 3)), vjust = 1.5, color = "red") +
+      labs(title = "X-bar Control Chart", x = "Sample Number", y = "Sample Mean (X-bar)") +
+      theme_minimal(base_size = 14) +
+      theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+  })
+  
+  # R Chart
+  output$r_chart <- renderPlot({
+    req(rv$data, rv$original_limits)
+    
+    data_matrix <- as.matrix(rv$data)
+    r_values <- apply(data_matrix, 1, function(x) max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+    
+    df <- data.frame(
+      Sample = 1:length(r_values),
+      R = r_values
+    )
+    
+    limits <- rv$original_limits$r
+    
+    ggplot(df, aes(x = Sample, y = R)) +
+      geom_line(color = "coral", size = 1) +
+      geom_point(color = "coral", size = 3) +
+      geom_hline(yintercept = limits$CL, color = "green", linetype = "solid", size = 1.2) +
+      geom_hline(yintercept = limits$UCL, color = "red", linetype = "dashed", size = 1) +
+      geom_hline(yintercept = limits$LCL, color = "red", linetype = "dashed", size = 1) +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$UCL, 
+               label = paste("UCL =", round(limits$UCL, 3)), vjust = -0.5, color = "red") +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$CL, 
+               label = paste("CL =", round(limits$CL, 3)), vjust = -0.5, color = "green") +
+      annotate("text", x = max(df$Sample) * 0.95, y = limits$LCL, 
+               label = paste("LCL =", round(limits$LCL, 3)), vjust = 1.5, color = "red") +
+      labs(title = "R Control Chart", x = "Sample Number", y = "Range (R)") +
+      theme_minimal(base_size = 14) +
+      theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+  })
+  
+  # Value boxes for X-bar
+  output$ucl_xbar_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$xbar$UCL, 3),
+      "X-bar UCL",
+      icon = icon("arrow-up"),
+      color = "red"
+    )
+  })
+  
+  output$cl_xbar_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$xbar$CL, 3),
+      "X-bar CL",
+      icon = icon("minus"),
+      color = "green"
+    )
+  })
+  
+  output$lcl_xbar_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$xbar$LCL, 3),
+      "X-bar LCL",
+      icon = icon("arrow-down"),
+      color = "red"
+    )
+  })
+  
+  # Value boxes for R
+  output$ucl_r_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$r$UCL, 3),
+      "R UCL",
+      icon = icon("arrow-up"),
+      color = "orange"
+    )
+  })
+  
+  output$cl_r_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$r$CL, 3),
+      "R CL",
+      icon = icon("minus"),
+      color = "green"
+    )
+  })
+  
+  output$lcl_r_box <- renderValueBox({
+    req(rv$original_limits)
+    valueBox(
+      round(rv$original_limits$r$LCL, 3),
+      "R LCL",
+      icon = icon("arrow-down"),
+      color = "orange"
+    )
+  })
+  
+  # Download X-bar chart
+  output$download_xbar <- downloadHandler(
+    filename = function() {
+      paste("xbar_chart_", Sys.Date(), ".png", sep = "")
+    },
+    content = function(file) {
+      ggsave(file, plot = last_plot(), device = "png", width = 10, height = 6, dpi = 300)
+    }
+  )
+  
+  # Download R chart
+  output$download_r <- downloadHandler(
+    filename = function() {
+      paste("r_chart_", Sys.Date(), ".png", sep = "")
+    },
+    content = function(file) {
+      ggsave(file, plot = last_plot(), device = "png", width = 10, height = 6, dpi = 300)
+    }
+  )
+  
+  # Data summary
+  output$data_summary <- renderPrint({
+    req(rv$data)
+    summary(rv$data)
+  })
+  
+  # Chart decisions
+  output$chart_decisions <- renderUI({
+    req(rv$data, rv$original_limits)
+    
+    data_matrix <- as.matrix(rv$data)
+    xbar_values <- rowMeans(data_matrix, na.rm = TRUE)
+    r_values <- apply(data_matrix, 1, function(x) max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+    
+    # Check for out-of-control points
+    xbar_out <- sum(xbar_values > rv$original_limits$xbar$UCL | xbar_values < rv$original_limits$xbar$LCL)
+    r_out <- sum(r_values > rv$original_limits$r$UCL | r_values < rv$original_limits$r$LCL)
+    
+    HTML(paste0(
+      "<h4 style='color: #3c8dbc;'><b>Process Analysis:</b></h4>",
+      "<ul style='font-size: 16px;'>",
+      "<li><b>Total Samples:</b> ", nrow(rv$data), "</li>",
+      "<li><b>Subgroup Size:</b> ", ncol(rv$data), "</li>",
+      "<li><b>X-bar Out-of-Control Points:</b> ", xbar_out, "</li>",
+      "<li><b>R Out-of-Control Points:</b> ", r_out, "</li>",
+      "</ul>",
+      
+      "<h4 style='color: #00a65a;'><b>Decision Recommendations:</b></h4>",
+      "<ul style='font-size: 16px;'>",
+      if (xbar_out == 0 && r_out == 0) {
+        "<li style='color: green;'>✅ <b>Process is in statistical control.</b> Both mean and variability are stable.</li>"
+      } else {
+        paste0(
+          "<li style='color: red;'>⚠️ <b>Process is OUT of control.</b></li>",
+          if (xbar_out > 0) paste0("<li style='color: orange;'>📊 X-bar chart shows ", xbar_out, " out-of-control points. Investigate process mean shifts.</li>"),
+          if (r_out > 0) paste0("<li style='color: orange;'>📉 R chart shows ", r_out, " out-of-control points. Investigate variability issues.</li>")
+        )
+      },
+      "<li><b>Action:</b> ", 
+      if (xbar_out == 0 && r_out == 0) {
+        "Continue monitoring. Process is stable."
+      } else {
+        "Investigate special causes and take corrective action."
+      },
+      "</li>",
+      "</ul>"
+    ))
+  })
+}
+
+# Run the app
+shinyApp(ui, server)
